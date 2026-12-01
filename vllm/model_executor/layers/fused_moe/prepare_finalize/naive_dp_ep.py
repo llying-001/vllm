@@ -145,6 +145,9 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
         # hidden_states and writes the gathered result back to the context so
         # experts can use the per-rank-local mapping.
         self._lora_context = None
+        # Set by the modular kernel when the experts are AITER's fused MoE, the
+        # only experts that take MXFP4 rows quantized before the all-gather.
+        self.mxfp4_dispatch = False
 
     def set_lora_context(self, ctx) -> None:
         self._lora_context = ctx
@@ -237,8 +240,10 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
             a1 = a1 * topk_weights.to(a1.dtype)
 
         mxfp4_dtypes: tuple[torch.dtype, torch.dtype] | None = None
-        if self._lora_context is None and _use_mxfp4_dispatch(
-            a1, quant_config, defer_input_quant
+        if (
+            self.mxfp4_dispatch
+            and self._lora_context is None
+            and _use_mxfp4_dispatch(a1, quant_config, defer_input_quant)
         ):
             from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
                 quantize_mxfp4_for_dispatch,

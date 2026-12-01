@@ -60,6 +60,7 @@ def _run_prepare(num_tokens: int | None, enabled: bool = True, **prepare_kwargs)
         mx_alignment=None,
     )
     pf = naive_dp_ep.MoEPrepareAndFinalizeNaiveDPEPModular()
+    pf.mxfp4_dispatch = prepare_kwargs.pop("aiter_experts", True)
     if prepare_kwargs.pop("lora", False):
         mapping = torch.zeros(8, dtype=torch.int32)
         meta = SimpleNamespace(token_lora_mapping=mapping)
@@ -128,6 +129,7 @@ def test_mxfp4_dispatch_gathers_packed_values_and_scales():
         (512, {"defer_input_quant": False}),
         (512, {"use_mxfp4_w4a4": False}),
         (512, {"lora": True}),
+        (512, {"aiter_experts": False}),  # other experts quantize BF16 rows
     ],
 )
 def test_mxfp4_dispatch_falls_back_to_bf16(num_tokens, kwargs):
@@ -137,6 +139,22 @@ def test_mxfp4_dispatch_falls_back_to_bf16(num_tokens, kwargs):
     assert result[0].dtype == torch.bfloat16
     assert result[1] is None
     localize.assert_called_once()
+
+
+@pytest.mark.parametrize("aiter", [True, False])
+def test_modular_kernel_enables_mxfp4_dispatch_for_aiter_experts_only(aiter):
+    """Only AITER's fused MoE takes the MXFP4 dispatch's pre-quantized rows."""
+    from vllm.model_executor.layers.fused_moe import modular_kernel as mk
+
+    pf = naive_dp_ep.MoEPrepareAndFinalizeNaiveDPEPModular()
+    experts = MagicMock(
+        spec=rocm_aiter_moe.AiterExperts if aiter else mk.FusedMoEExpertsModular
+    )
+    experts.moe_config.moe_parallel_config = None
+    rocm = SimpleNamespace(is_rocm=lambda: True, is_cuda=lambda: False)
+    with patch.object(mk, "current_platform", rocm):
+        mk.FusedMoEKernelModularImpl(pf, experts)
+    assert pf.mxfp4_dispatch is aiter
 
 
 @pytest.mark.parametrize(
