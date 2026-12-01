@@ -128,6 +128,7 @@ def _prepare(packed: bool, manager_ok: bool = True):
     manager.dispatch_packed.side_effect = lambda t, sp: torch.cat([t] * NUM_RANKS)
     localize = MagicMock(side_effect=lambda t: t)
     pf = naive_dp_ep.MoEPrepareAndFinalizeNaiveDPEPModular()
+    pf.mxfp4_dispatch = True  # set by the modular kernel for AITER experts
     ops = rocm_aiter_moe.rocm_aiter_ops
     with ExitStack() as stack:
         for target, attr, value in (
