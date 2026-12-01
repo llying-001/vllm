@@ -161,7 +161,9 @@ if HAS_TRITON:
         # candidate order does not matter: the selector does not depend on it.
         NT: gl.constexpr = 64 * NW
         R: gl.constexpr = T // (NT * 4)
-        L3: gl.constexpr = gl.BlockedLayout([R, 1, 4], [1, 64, 1], [1, NW, 1], [2, 1, 0])
+        L3: gl.constexpr = gl.BlockedLayout(
+            [R, 1, 4], [1, 64, 1], [1, NW, 1], [2, 1, 0]
+        )
         LRT: gl.constexpr = gl.SliceLayout(2, L3)
         L2: gl.constexpr = gl.BlockedLayout([R, 1], [1, 64], [1, NW], [1, 0])
         L1: gl.constexpr = gl.BlockedLayout([1], [64], [NW], [0])
@@ -172,7 +174,9 @@ if HAS_TRITON:
         a = gl.arange(0, R, layout=gl.SliceLayout(1, LRT))
         t = gl.arange(0, NT, layout=gl.SliceLayout(0, LRT))
         v = gl.arange(0, 4, layout=gl.SliceLayout(0, gl.SliceLayout(1, L3)))
-        va = gl.expand_dims(gl.expand_dims(a, 1) * (NT * 4) + gl.expand_dims(t, 0) * 4, 2)
+        va = gl.expand_dims(
+            gl.expand_dims(a, 1) * (NT * 4) + gl.expand_dims(t, 0) * 4, 2
+        )
         loc = va + gl.expand_dims(gl.expand_dims(v, 0), 1)
         for c in range(pid, total, GRID):
             r = gl.sum((c >= pref).to(gl.int32), 0)
@@ -187,7 +191,10 @@ if HAS_TRITON:
             # 2**31 bytes): a base derived from the reduced `r` is not provably
             # uniform and every buffer op would become a waterfall loop.
             b = gl.amd.cdna3.buffer_load(
-                ptr=logits_ptr, offsets=r * stride_l + idx, mask=(start + va) < L, other=-1
+                ptr=logits_ptr,
+                offsets=r * stride_l + idx,
+                mask=(start + va) < L,
+                other=-1,
             )
             key = gl.where(b >= 0, b, (~b) ^ (-2147483648))
             si = ((idx < L) & (key >= thr)).to(gl.int32)
@@ -207,11 +214,17 @@ if HAS_TRITON:
                 rv = gl.convert_layout(
                     gl.associative_scan(s_vb, 0, _sum_combine) - s_vb, LRT
                 )
-                rk = gl.expand_dims(rv, 2) + (gl.associative_scan(si, 2, _sum_combine) - si)
+                rk = gl.expand_dims(rv, 2) + (
+                    gl.associative_scan(si, 2, _sum_combine) - si
+                )
                 p = base + gl.expand_dims(gl.expand_dims(tb, 0), 2) + rk
                 mm = (si != 0) & (p < CAND)
-                gl.amd.cdna3.buffer_store(key, ptr=ckey_ptr, offsets=r * CAND + p, mask=mm)
-                gl.amd.cdna3.buffer_store(idx, ptr=cidx_ptr, offsets=r * CAND + p, mask=mm)
+                gl.amd.cdna3.buffer_store(
+                    key, ptr=ckey_ptr, offsets=r * CAND + p, mask=mm
+                )
+                gl.amd.cdna3.buffer_store(
+                    idx, ptr=cidx_ptr, offsets=r * CAND + p, mask=mm
+                )
 
 
 @triton.jit
