@@ -150,7 +150,7 @@ def test_modular_kernel_enables_mxfp4_dispatch_for_aiter_experts_only(aiter):
     experts = MagicMock(
         spec=rocm_aiter_moe.AiterExperts if aiter else mk.FusedMoEExpertsModular
     )
-    experts.moe_config.moe_parallel_config = None
+    experts.moe_config = SimpleNamespace(moe_parallel_config=None)
     rocm = SimpleNamespace(is_rocm=lambda: True, is_cuda=lambda: False)
     with patch.object(mk, "current_platform", rocm):
         mk.FusedMoEKernelModularImpl(pf, experts)
