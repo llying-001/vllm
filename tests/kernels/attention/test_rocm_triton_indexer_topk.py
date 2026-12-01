@@ -36,6 +36,13 @@ def test_guard_accepts_decode_shapes(enabled):
     assert tk.use_triton_decode_top_k(*_guard_inputs(rows=128, topk=512))
 
 
+def test_guard_follows_the_whole_decode_step(enabled):
+    """A TP rank's slice of a decode step picks the kernel the step would, so
+    ranks that split the step's rows unevenly agree."""
+    assert tk.use_triton_decode_top_k(*_guard_inputs(rows=64), step_rows=128)
+    assert not tk.use_triton_decode_top_k(*_guard_inputs(rows=64), step_rows=256)
+
+
 def test_guard_off_by_default(monkeypatch):
     monkeypatch.delenv("VLLM_ROCM_USE_TRITON_INDEXER_DECODE_TOPK", raising=False)
     with patch.object(tk, "_platform_supported", return_value=True):

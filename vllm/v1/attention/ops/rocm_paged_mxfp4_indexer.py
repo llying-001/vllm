@@ -732,14 +732,17 @@ def _dense_decode(layer: _Layer, logits_width: int, candidate_write: bool) -> No
     elif candidates is not None:
         _apply_candidate_mask_strided(logits, None, lengths, candidates, layer.block)
     out = layer.topk_buffer[:rows, : layer.topk_tokens]
+    step_rows = _decode_step_rows(metadata, rows)
     if (
         layer.compress_ratio == 1
         and candidates is None
-        and use_triton_decode_top_k(logits, lengths, out, layer.topk_tokens)
+        and use_triton_decode_top_k(
+            logits, lengths, out, layer.topk_tokens, step_rows=step_rows
+        )
     ):
         triton_decode_top_k(logits, lengths, out, layer.topk_tokens)
         return
-    _topk(logits, lengths, out, layer.topk_tokens, _decode_step_rows(metadata, rows))
+    _topk(logits, lengths, out, layer.topk_tokens, step_rows)
 
 
 def _gather_prefill(

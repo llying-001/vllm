@@ -404,16 +404,20 @@ def use_triton_decode_top_k(
     lengths: torch.Tensor,
     out: torch.Tensor,
     topk: int,
+    step_rows: int | None = None,
 ) -> bool:
     """Whether `triton_decode_top_k` should run this decode top-k: enabled
     with VLLM_ROCM_USE_TRITON_INDEXER_DECODE_TOPK on gfx950, and the shapes
     fit the kernel. Depends only on shapes, dtypes and strides, so a CUDA
-    graph replays the same choice."""
+    graph replays the same choice. `step_rows` is the whole decode step's row
+    count when `logits` holds a TP rank's slice of it, so every rank of the
+    step picks the same kernel."""
     if not (envs.VLLM_ROCM_USE_TRITON_INDEXER_DECODE_TOPK and _platform_supported()):
         return False
     rows = logits.shape[0]
     return (
         0 < rows <= MAX_ROWS
+        and (step_rows is None or step_rows <= MAX_ROWS)
         and logits.dim() == 2
         and logits.dtype == torch.float32
         and logits.stride(1) == 1
