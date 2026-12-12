@@ -23,10 +23,10 @@ from vllm.v1.worker.workspace import WorkspaceManager, current_workspace_manager
 
 @cache
 def _make_comm_stream(device: torch.device) -> torch.cuda.Stream:
-    """Keep one worker-lifetime stream per device for the slices' collectives,
-    at the greatest priority so they do not queue behind compute work. A
-    compute stream restricted to part of the CUs keeps that CU mask instead, at
-    normal priority: HIP has no stream with both."""
+    """Keep one worker-lifetime stream per device for the slices' collectives.
+    Only a compute stream restricted to part of the CUs gets a queue created
+    with its CU mask: with all CUs, such a queue made the split steps slower
+    than a plain stream."""
     from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
 
     runtime = CudaRTLibrary()
@@ -42,8 +42,7 @@ def _make_comm_stream(device: torch.device) -> torch.cuda.Stream:
         mask = (ctypes.c_uint32 * count)()
         runtime.CUDART_CHECK(get_mask(compute.cuda_stream, count, mask))
         if sum(bin(word).count("1") for word in mask) >= num_cus:
-            _, greatest = torch.cuda.Stream.priority_range()
-            return torch.cuda.Stream(device=device, priority=greatest)
+            return torch.cuda.Stream(device=device)
         create = lib.hipExtStreamCreateWithCUMask
         create.argtypes = [ctypes.POINTER(pointer), ctypes.c_uint32, words]
         destroy = lib.hipStreamDestroy

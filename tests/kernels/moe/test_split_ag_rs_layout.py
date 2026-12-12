@@ -102,12 +102,13 @@ def test_pynccl_and_device_see_same_stream():
 @pytest.mark.skipif(
     not torch.cuda.is_available() or not torch.version.hip, reason="requires ROCm"
 )
-def test_comm_stream_has_greatest_priority():
+def test_comm_stream_with_all_cus_is_plain_stream():
     from vllm.model_executor.layers.fused_moe.split_ag_rs import _make_comm_stream
 
     device = torch.cuda.current_stream().device
-    _, greatest = torch.cuda.Stream.priority_range()
-    assert _make_comm_stream(device).priority == greatest
+    side = _make_comm_stream(device)
+    assert not isinstance(side, torch.cuda.ExternalStream)
+    assert side.cuda_stream != torch.cuda.current_stream(device).cuda_stream
 
 
 @pytest.mark.skipif(
