@@ -665,6 +665,7 @@ steps:
       - pytest -v -s tests/kernels/attention/test_rocm_aiter_mla_fp8_support.py
       - pytest -v -s tests/kernels/attention/test_rocm_aiter_mla_op_registration.py
       - pytest -v -s tests/kernels/attention/test_rocm_triton_attn_dsv4.py::test_dsv41_adaptive_mla_swa_metadata_graph_replay
+      - pytest -v -s tests/kernels/attention/test_rocm_triton_attn_dsv4.py::test_plain_fp8_fused_q_rope_matches_separate_q_pass
       - pytest -v -s tests/kernels/attention/test_dcp_indexer_rocm.py
       - pytest -v -s tests/kernels/attention/test_kimi_mxfp4_indexer.py
       - pytest -v -s tests/kernels/attention/test_rocm_aiter_flydsl_sparse_mla.py
