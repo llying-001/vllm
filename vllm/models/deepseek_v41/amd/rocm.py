@@ -8,6 +8,7 @@ from typing import Any, ClassVar, cast
 
 import torch
 
+import vllm.envs as envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CUDAGraphMode, VllmConfig, get_current_vllm_config
 from vllm.config.cache import CacheDType
@@ -759,6 +760,8 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         return super()._indexer_cls(k_cache)
 
     def __init__(self, *args, **kwargs):
+        from vllm._aiter_ops import rocm_aiter_ops
+
         vllm_config = args[0] if args else kwargs["vllm_config"]
         super().__init__(*args, **kwargs)
         # Only CDNA3 keeps wo_a on the checkpoint's method; the other wo_a paths
@@ -809,6 +812,16 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
         self._plain_fp8_kv = self.kv_cache_torch_dtype == torch.float8_e4m3fn
         if self._plain_fp8_kv:
             _register_plain_fp8_kv_scales(self, self._use_aiter_sparse_mla)
+        # Steps of at least this many tokens hand attention the raw bf16 q,
+        # which the aiter kernel rotates and casts to fp8; None: never.
+        self._fused_q_rope_min_tokens = (
+            envs.VLLM_ROCM_AITER_SPARSE_MLA_FUSED_Q_ROPE_MIN_TOKENS
+            if self._plain_fp8_kv
+            and not self.use_pcp
+            and self.n_local_heads in (8, 16, 32, 64, 128)
+            and rocm_aiter_ops.sparse_mla_fuses_q_rope()
+            else None
+        )
         if self.indexer is not None and _indexer_shardq_enabled(vllm_config):
             # The indexer scores this rank's ShardQ tokens, then gathers the
             # top-k back into token order: attention stays head-sharded.
@@ -1142,6 +1155,25 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
             q_fp8 = akr_attn.rope_insert(self, q, kv, positions, attn_metadata)
             if q_fp8 is not None:
                 return q_fp8
+        if (
+            self._fused_q_rope_min_tokens is not None
+            and isinstance(attn_metadata, dict)
+            and q.shape[0] >= self._fused_q_rope_min_tokens
+        ):
+            # Insert the KV row only; q stays raw for _plain_fp8_sparse_mla.
+            swa_metadata = cast(
+                DeepseekSparseSWAMetadata, attn_metadata[self.swa_cache_layer.prefix]
+            )
+            torch.ops._C.fused_deepseek_v4_kv_rope_insert(
+                kv,
+                self.swa_cache_layer.kv_cache,
+                swa_metadata.slot_mapping,
+                positions,
+                self.rotary_emb.cos_sin_cache,
+                swa_metadata.block_size,
+                self._flashinfer_fp8_kv_scale,
+            )
+            return q
         return super()._fused_qnorm_rope_kv_insert(q, kv, positions, attn_metadata)
 
     @eager_break_during_capture
@@ -1337,7 +1369,8 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
             assert output.shape == q.shape, (
                 f"output buffer shape {output.shape} must match q shape {q.shape}"
             )
-            # A per-tensor fp8 cache comes with an fp8 q; the output stays bf16.
+            # A per-tensor fp8 cache comes with an fp8 (or a raw bf16) q; the
+            # output stays bf16.
             expected_dtype = (
                 torch.bfloat16 if q.dtype == torch.float8_e4m3fn else q.dtype
             )
@@ -1569,6 +1602,7 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
             if (
                 self.akr is not None
                 and output_mxfp8 is not None
+                and q.dtype == torch.float8_e4m3fn
                 and akr_mla.sparse_mla_decode(
                     self,
                     q,

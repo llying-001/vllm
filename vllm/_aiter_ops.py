@@ -5,6 +5,7 @@ import ctypes
 import dataclasses
 import functools
 import importlib
+import inspect
 import itertools
 import logging
 import os
@@ -4453,6 +4454,14 @@ class rocm_aiter_ops:
 
     @staticmethod
     @functools.cache
+    def sparse_mla_fuses_q_rope() -> bool:
+        """Whether the installed aiter sparse MLA rotates and casts a raw q."""
+        from aiter.ops.triton.attention.sparse_mla import sparse_mla_fwd
+
+        return "q_rope_positions" in inspect.signature(sparse_mla_fwd).parameters
+
+    @staticmethod
+    @functools.cache
     def _flydsl_sparse_mla_ops() -> tuple[Callable, Callable] | None:
         """Return the FlyDSL sparse MLA (supported, fwd), or None if absent.
 
@@ -4574,6 +4583,8 @@ class rocm_aiter_ops:
         out_mxfp8: tuple[torch.Tensor, torch.Tensor] | None = None,
         return_lse: bool = False,
         dot_precision: str | None = None,
+        q_rope_positions: torch.Tensor | None = None,
+        q_rope_cos_sin_cache: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
         """Sparse MLA read straight from the KV cache, for prefill and decode.
 
@@ -4587,13 +4598,22 @@ class rocm_aiter_ops:
         compressed tokens here. inv_rope_positions and inv_rope_cos_sin_cache
         make the store apply the inverse RoPE; out_mxfp8 = (data, scale)
         replaces o with MXFP8 rows. dot_precision overrides the default
-        selected from q's dtype.
+        selected from q's dtype. With q_rope_positions and q_rope_cos_sin_cache
+        (see sparse_mla_fuses_q_rope), q is the raw bf16 projection, which the
+        kernel rotates and casts to fp8 with q_scale.
 
         With VLLM_ROCM_USE_AITER_FLYDSL_SPARSE_MLA, the calls the FlyDSL
         kernel supports (bf16 q, fp8_ds_mla, no scales/sink/extra) run there.
         """
         assert (o is None) != (out_mxfp8 is None)
         fp8_q = q.dtype == FP8_DTYPE
+        q_rope = {}
+        if q_rope_positions is not None:
+            fp8_q = True  # the kernel casts q to fp8 with q_scale
+            q_rope = dict(
+                q_rope_positions=q_rope_positions,
+                q_rope_cos_sin_cache=q_rope_cos_sin_cache,
+            )
         if dot_precision is None:
             dot_precision = "fp8" if fp8_q else "bf16"
         # The FlyDSL supports() check knows nothing of the inverse-RoPE
@@ -4604,6 +4624,7 @@ class rocm_aiter_ops:
             and out_mxfp8 is None
             and inv_rope_positions is None
             and inv_rope_cos_sin_cache is None
+            and not q_rope
         )
         if flydsl_eligible:
             handled, lse = rocm_aiter_ops._flydsl_sparse_mla_fwd(
@@ -4651,6 +4672,7 @@ class rocm_aiter_ops:
             inv_rope_cos_sin_cache=inv_rope_cos_sin_cache,
             out_mxfp8=out_mxfp8,
             return_lse=return_lse,
+            **q_rope,
         )
         return lse
 

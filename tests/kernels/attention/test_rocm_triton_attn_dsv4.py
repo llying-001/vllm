@@ -3232,3 +3232,104 @@ def test_sparse_mla_backend_forward_mqa_fp8_ds_mla_merged_cache() -> None:
 
     err = (output.float() - ref).abs()
     assert err.max().item() < 0.02, f"max abs err {err.max().item()}"
+
+
+@requires_gfx950
+@pytest.mark.parametrize("num_tokens", [7, 512])
+@torch.inference_mode()
+def test_plain_fp8_fused_q_rope_matches_separate_q_pass(
+    num_tokens: int, default_vllm_config
+) -> None:
+    """Large DeepSeek V4.1 steps on a per-tensor fp8 cache insert the KV row
+    alone and let the aiter sparse MLA rotate and cast the raw q. That must
+    write the cache bytes of the fused Q + KV insert it replaces, and give its
+    attention output up to e4m3 rounding of the rare q code that lands a step
+    away."""
+    import vllm._custom_ops  # noqa: F401  (registers torch.ops._C)
+    from vllm._aiter_ops import rocm_aiter_ops
+
+    if not rocm_aiter_ops.sparse_mla_fuses_q_rope():
+        pytest.skip("the installed aiter sparse MLA takes no raw q")
+    device = torch.device("cuda")
+    set_random_seed(0)
+    num_heads, block_size, num_blocks = 64, 64, 16
+    num_slots = num_blocks * block_size
+    fp8 = torch.float8_e4m3fn
+    q_scale = torch.tensor([0.5], device=device)
+    kv_scale = torch.tensor([0.25], device=device)
+    rotary_emb = _make_dsv4_rotary(device)
+    cos_sin_cache = rotary_emb.cos_sin_cache
+    positions = torch.randint(0, _ROTARY_CACHE_LEN, (num_tokens,), device=device)
+    q = torch.randn(num_tokens, num_heads, HEAD_DIM, device=device).bfloat16()
+    kv = torch.randn(num_tokens, HEAD_DIM, device=device).bfloat16()
+    slot_mapping = torch.randperm(num_slots, device=device)[:num_tokens]
+
+    def random_cache() -> torch.Tensor:
+        return torch.randn(num_blocks, block_size, HEAD_DIM, device=device).to(fp8)
+
+    cache, extra_cache = random_cache(), random_cache()
+    kv_only_cache = cache.clone()
+    q_fp8 = torch.empty_like(q, dtype=fp8)
+    torch.ops._C.fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert(
+        q,
+        kv,
+        q_fp8,
+        cache,
+        slot_mapping,
+        positions,
+        cos_sin_cache,
+        kv_scale,
+        1.0 / q_scale,
+        1e-6,
+        block_size,
+        False,
+    )
+    torch.ops._C.fused_deepseek_v4_kv_rope_insert(
+        kv,
+        kv_only_cache,
+        slot_mapping,
+        positions,
+        cos_sin_cache,
+        block_size,
+        kv_scale,
+    )
+    assert torch.equal(kv_only_cache.view(torch.uint8), cache.view(torch.uint8))
+
+    def ragged(keys_per_row: int) -> tuple[torch.Tensor, torch.Tensor]:
+        indices = torch.rand(num_tokens, num_slots, device=device).argsort(dim=1)
+        indptr = torch.arange(num_tokens + 1, device=device) * keys_per_row
+        return indptr.int(), indices[:, :keys_per_row].reshape(-1).int()
+
+    (swa_indptr, swa_indices), (extra_indptr, extra_indices) = ragged(64), ragged(96)
+    sink = torch.randn(num_heads, device=device)
+
+    def attend(q_in: torch.Tensor, **q_rope) -> torch.Tensor:
+        out = torch.empty_like(q)
+        rocm_aiter_ops.triton_sparse_mla_fwd(
+            q_in,
+            cache,
+            out,
+            HEAD_DIM**-0.5,
+            swa_indptr,
+            swa_indices,
+            kv_lora_rank=HEAD_DIM,
+            qk_rope_head_dim=0,
+            q_scale=q_scale,
+            kv_scale=kv_scale,
+            attn_sink=sink,
+            extra_kv_buffer=extra_cache,
+            extra_kv_indptr=extra_indptr,
+            extra_kv_indices=extra_indices,
+            has_invalid=False,
+            dot_precision="fp8",
+            inv_rope_positions=positions,
+            inv_rope_cos_sin_cache=cos_sin_cache,
+            **q_rope,
+        )
+        return out
+
+    expected = attend(q_fp8)
+    actual = attend(q, q_rope_positions=positions, q_rope_cos_sin_cache=cos_sin_cache)
+    # one bf16 ulp of the largest output
+    tol = 2**-7 * expected.float().abs().amax()
+    assert (actual.float() - expected.float()).abs().amax() <= tol
