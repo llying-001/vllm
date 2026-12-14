@@ -1182,6 +1182,7 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
                 and swa_metadata.num_decode_tokens == 0
             ):
                 # Insert the KV row only; q stays raw for _plain_fp8_sparse_mla.
+                assert positions.dtype == torch.int64
                 torch.ops._C.fused_deepseek_v4_kv_rope_insert(
                     kv,
                     self.swa_cache_layer.kv_cache,
@@ -1190,6 +1191,7 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
                     self.rotary_emb.cos_sin_cache,
                     swa_metadata.block_size,
                     self._flashinfer_fp8_kv_scale,
+                    self.kv_mxfp8,
                 )
                 return q
         return super()._fused_qnorm_rope_kv_insert(q, kv, positions, attn_metadata)
