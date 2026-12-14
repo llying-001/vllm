@@ -1978,6 +1978,9 @@ class DeepseekV41ROCMAiterMLAAttention(DeepseekV4Attention):
                 topk_indptr,
                 positions=positions,
                 output_mxfp8=output_mxfp8,
+                # the raw q _fused_qnorm_rope_kv_insert left; q is normed
+                # before wq_b, so RoPE + fp8 cast is all it still needs
+                q_rope=q.dtype == torch.bfloat16,
             )
             return
         # Both fp8 caches are read in place: the SWA window as the main segment,

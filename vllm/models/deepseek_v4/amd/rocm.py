@@ -197,19 +197,28 @@ def _plain_fp8_sparse_mla(
     topk_indptr: torch.Tensor | None,
     positions: torch.Tensor | None = None,
     output_mxfp8: tuple[torch.Tensor, torch.Tensor] | None = None,
+    q_rope: bool = False,
 ) -> None:
     """Sparse MLA through aiter on per-tensor fp8 rows, with fp8 dots. RoPE
     lives inside the 512-wide row, so it runs the rope-free geometry. Both
-    caches share one KV scale. The store can apply inverse RoPE and MXFP8. A
-    bf16 q is the raw projection, which the kernel rotates and casts to fp8."""
+    caches share one KV scale. The store can apply inverse RoPE and MXFP8.
+
+    q is fp8 and ready, or with q_rope the raw bf16 projection, which the
+    kernel rotates and casts to fp8. That is all a raw q gets: only a model
+    whose q needs no norm after wq_b (DeepSeek V4.1) may pass q_rope."""
     from vllm._aiter_ops import rocm_aiter_ops
 
     assert output_mxfp8 is None or positions is not None
+    assert q.dtype == (torch.bfloat16 if q_rope else torch.float8_e4m3fn), (
+        f"q dtype {q.dtype} with q_rope={q_rope}"
+    )
     cos_sin_cache = None if positions is None else layer.rotary_emb.cos_sin_cache
-    q_rope = {}
-    if q.dtype == torch.bfloat16:
+    q_rope_args = {}
+    if q_rope:
         assert positions is not None
-        q_rope = dict(q_rope_positions=positions, q_rope_cos_sin_cache=cos_sin_cache)
+        q_rope_args = dict(
+            q_rope_positions=positions, q_rope_cos_sin_cache=cos_sin_cache
+        )
     rocm_aiter_ops.triton_sparse_mla_fwd(
         q,
         swa_k_cache,
@@ -231,7 +240,7 @@ def _plain_fp8_sparse_mla(
         inv_rope_positions=positions,
         inv_rope_cos_sin_cache=cos_sin_cache,
         out_mxfp8=output_mxfp8,
-        **q_rope,
+        **q_rope_args,
     )
 
 
