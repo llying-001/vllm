@@ -143,10 +143,22 @@ def _fused_q_rope_min_tokens(
         or use_pcp
         or num_heads not in (8, 16, 32, 64, 128)
         or is_neox_style
-        or not rocm_aiter_ops.sparse_mla_fuses_q_rope()
     ):
         return None
-    return envs.VLLM_ROCM_AITER_SPARSE_MLA_FUSED_Q_ROPE_MIN_TOKENS
+    if not rocm_aiter_ops.sparse_mla_fuses_q_rope():
+        logger.info_once(
+            "The installed aiter sparse MLA takes no raw q (no q_rope_positions); "
+            "DeepSeek V4.1 keeps the separate Q RoPE + fp8 cast pass."
+        )
+        return None
+    min_tokens = envs.VLLM_ROCM_AITER_SPARSE_MLA_FUSED_Q_ROPE_MIN_TOKENS
+    logger.info_once(
+        "DeepSeek V4.1 rotates and fp8-casts Q inside the aiter sparse MLA on "
+        "steps of at least %d tokens without decode tokens "
+        "(VLLM_ROCM_AITER_SPARSE_MLA_FUSED_Q_ROPE_MIN_TOKENS).",
+        min_tokens,
+    )
+    return min_tokens
 
 
 def _build_indptr_from_lengths(lengths: torch.Tensor) -> torch.Tensor:

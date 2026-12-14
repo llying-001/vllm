@@ -1493,9 +1493,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Smallest DeepSeek V4.1 step (tokens) with a per-tensor fp8 KV cache
     # (--kv-cache-dtype fp8_e4m3) whose Q RoPE and fp8 cast run inside the aiter
-    # sparse MLA kernel rather than in a separate pass over Q. Needs an aiter
-    # whose sparse_mla_fwd takes q_rope_positions; set it above
-    # max_num_batched_tokens to always keep the separate pass.
+    # sparse MLA kernel rather than in a separate pass over Q. Steps with decode
+    # tokens always keep the separate pass. Needs an aiter whose sparse_mla_fwd
+    # takes q_rope_positions. <= 0: every step without decode tokens; above
+    # --max-num-batched-tokens: never, so always the separate pass.
     "VLLM_ROCM_AITER_SPARSE_MLA_FUSED_Q_ROPE_MIN_TOKENS": lambda: int(
         os.getenv("VLLM_ROCM_AITER_SPARSE_MLA_FUSED_Q_ROPE_MIN_TOKENS", "2048")
     ),
