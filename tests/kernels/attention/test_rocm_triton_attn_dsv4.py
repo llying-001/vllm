@@ -3236,15 +3236,20 @@ def test_sparse_mla_backend_forward_mqa_fp8_ds_mla_merged_cache() -> None:
 
 @requires_gfx950
 @pytest.mark.parametrize("num_tokens", [7, 512])
+@pytest.mark.parametrize("num_heads", [16, 32, 64])
+@pytest.mark.parametrize("one_alloc", [False, True], ids=["two_allocs", "one_alloc"])
+@pytest.mark.parametrize("mxfp8", [False, True], ids=["bf16_out", "mxfp8_out"])
 @torch.inference_mode()
 def test_plain_fp8_fused_q_rope_matches_separate_q_pass(
-    num_tokens: int, default_vllm_config
+    num_tokens: int, num_heads: int, one_alloc: bool, mxfp8: bool, default_vllm_config
 ) -> None:
     """Large DeepSeek V4.1 steps on a per-tensor fp8 cache insert the KV row
     alone and let the aiter sparse MLA rotate and cast the raw q. That must
     write the cache bytes of the fused Q + KV insert it replaces, and give its
     attention output up to e4m3 rounding of the rare q code that lands a step
-    away."""
+    away. The two caches are separate allocations (the kernel's two loops) or
+    pages interleaved in one allocation (one loop), and the output is bf16 or
+    the MXFP8 that gfx950 runs in production."""
     import vllm._custom_ops  # noqa: F401  (registers torch.ops._C)
     from vllm._aiter_ops import rocm_aiter_ops
 
@@ -3252,7 +3257,7 @@ def test_plain_fp8_fused_q_rope_matches_separate_q_pass(
         pytest.skip("the installed aiter sparse MLA takes no raw q")
     device = torch.device("cuda")
     set_random_seed(0)
-    num_heads, block_size, num_blocks = 64, 64, 16
+    block_size, num_blocks = 64, 16
     num_slots = num_blocks * block_size
     fp8 = torch.float8_e4m3fn
     q_scale = torch.tensor([0.5], device=device)
@@ -3264,11 +3269,18 @@ def test_plain_fp8_fused_q_rope_matches_separate_q_pass(
     kv = torch.randn(num_tokens, HEAD_DIM, device=device).bfloat16()
     slot_mapping = torch.randperm(num_slots, device=device)[:num_tokens]
 
-    def random_cache() -> torch.Tensor:
-        return torch.randn(num_blocks, block_size, HEAD_DIM, device=device).to(fp8)
+    def random_pages(*shape: int) -> torch.Tensor:
+        return torch.randn(*shape, block_size, HEAD_DIM, device=device).to(fp8)
 
-    cache, extra_cache = random_cache(), random_cache()
-    kv_only_cache = cache.clone()
+    if one_alloc:
+        # Both caches' pages interleave in one allocation under one KV scale.
+        pool = random_pages(num_blocks, 2)
+        kv_only_pool = pool.clone()
+        cache, extra_cache, kv_only_cache = pool[:, 0], pool[:, 1], kv_only_pool[:, 0]
+    else:
+        cache, extra_cache = random_pages(num_blocks), random_pages(num_blocks)
+        kv_only_cache = cache.clone()
+        pool, kv_only_pool = cache, kv_only_cache
     q_fp8 = torch.empty_like(q, dtype=fp8)
     torch.ops._C.fused_deepseek_v4_qnorm_rope_kv_rope_full_cache_fp8_insert(
         q,
@@ -3293,7 +3305,7 @@ def test_plain_fp8_fused_q_rope_matches_separate_q_pass(
         block_size,
         kv_scale,
     )
-    assert torch.equal(kv_only_cache.view(torch.uint8), cache.view(torch.uint8))
+    assert torch.equal(kv_only_pool.view(torch.uint8), pool.view(torch.uint8))
 
     def ragged(keys_per_row: int) -> tuple[torch.Tensor, torch.Tensor]:
         indices = torch.rand(num_tokens, num_slots, device=device).argsort(dim=1)
@@ -3304,7 +3316,14 @@ def test_plain_fp8_fused_q_rope_matches_separate_q_pass(
     sink = torch.randn(num_heads, device=device)
 
     def attend(q_in: torch.Tensor, **q_rope) -> torch.Tensor:
-        out = torch.empty_like(q)
+        out = None if mxfp8 else torch.empty_like(q)
+        out_mxfp8 = None
+        if mxfp8:
+            width = num_heads * HEAD_DIM
+            out_mxfp8 = (
+                torch.empty(num_tokens, width, dtype=fp8, device=device),
+                torch.empty(num_tokens, width // 32, dtype=torch.uint8, device=device),
+            )
         rocm_aiter_ops.triton_sparse_mla_fwd(
             q_in,
             cache,
@@ -3324,12 +3343,123 @@ def test_plain_fp8_fused_q_rope_matches_separate_q_pass(
             dot_precision="fp8",
             inv_rope_positions=positions,
             inv_rope_cos_sin_cache=cos_sin_cache,
+            out_mxfp8=out_mxfp8,
             **q_rope,
         )
+        if out_mxfp8 is not None:
+            return _mxfp8_dequant(*out_mxfp8).view_as(q)
         return out
 
     expected = attend(q_fp8)
     actual = attend(q, q_rope_positions=positions, q_rope_cos_sin_cache=cos_sin_cache)
-    # one bf16 ulp of the largest output
-    tol = 2**-7 * expected.float().abs().amax()
+    # One bf16 ulp of the largest output; with MXFP8, that ulp can flip an
+    # output's e4m3 rounding, so one e4m3 step of it.
+    tol = 2 ** (-3 if mxfp8 else -7) * expected.float().abs().amax()
     assert (actual.float() - expected.float()).abs().amax() <= tol
+
+
+def _dsv41_fused_q_rope_layer(min_tokens: int | None):
+    """Just enough of a DeepSeek V4.1 ROCm attention layer, on the CPU, for
+    _fused_qnorm_rope_kv_insert to pick its path."""
+    from vllm.models.deepseek_v41.amd.rocm import DeepseekV41ROCMAiterMLAAttention
+
+    layer = object.__new__(DeepseekV41ROCMAiterMLAAttention)
+    torch.nn.Module.__init__(layer)
+    layer.akr = None
+    layer._fused_q_rope_min_tokens = min_tokens
+    layer.kv_mxfp8 = False
+    layer.swa_cache_layer = SimpleNamespace(
+        prefix="swa", kv_cache=torch.empty(4, 64, HEAD_DIM, dtype=torch.float8_e4m3fn)
+    )
+    layer.rotary_emb = SimpleNamespace(
+        cos_sin_cache=torch.zeros(_ROTARY_CACHE_LEN, ROPE_HEAD_DIM)
+    )
+    layer._flashinfer_fp8_kv_scale = torch.ones(1)
+    return layer
+
+
+@pytest.mark.parametrize(
+    ("num_tokens", "num_decode_tokens", "aiter_fuses", "fused"),
+    [
+        (4, 0, True, True),
+        (3, 0, True, False),
+        (6, 2, True, False),
+        (4, 0, False, False),
+    ],
+    ids=["prefill", "small", "with_decode", "old_aiter"],
+)
+def test_dsv41_fused_q_rope_dispatch(
+    monkeypatch, num_tokens: int, num_decode_tokens: int, aiter_fuses: bool, fused: bool
+) -> None:
+    """A decode-free step of at least the threshold inserts the KV row alone
+    and keeps the raw bf16 q for the aiter sparse MLA. Smaller steps, steps
+    with decode tokens (whose rows need an fp8 q for the AKR decode) and an
+    aiter without the option take the fused Q + KV insert's fp8 q."""
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.models.deepseek_v41.amd import rocm as v41_rocm
+    from vllm.models.deepseek_v41.attention import DeepseekV4Attention
+
+    monkeypatch.setattr(rocm_aiter_ops, "sparse_mla_fuses_q_rope", lambda: aiter_fuses)
+    monkeypatch.setenv("VLLM_ROCM_AITER_SPARSE_MLA_FUSED_Q_ROPE_MIN_TOKENS", "4")
+    layer = _dsv41_fused_q_rope_layer(
+        v41_rocm._fused_q_rope_min_tokens(True, False, 16, False)
+    )
+    kv_only_calls = []
+    monkeypatch.setattr(
+        torch.ops._C,
+        "fused_deepseek_v4_kv_rope_insert",
+        lambda *args: kv_only_calls.append(args),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        DeepseekV4Attention,
+        "_fused_qnorm_rope_kv_insert",
+        lambda self, q, kv, positions, attn_metadata: q.to(torch.float8_e4m3fn),
+    )
+    q = torch.randn(num_tokens, 16, HEAD_DIM).bfloat16()
+    kv = torch.randn(num_tokens, HEAD_DIM).bfloat16()
+    positions = torch.arange(num_tokens)
+    swa_metadata = SimpleNamespace(
+        num_decode_tokens=num_decode_tokens,
+        slot_mapping=torch.arange(num_tokens),
+        block_size=64,
+    )
+
+    out = layer._fused_qnorm_rope_kv_insert(q, kv, positions, {"swa": swa_metadata})
+
+    if fused:
+        assert out is q
+        assert len(kv_only_calls) == 1
+        args = kv_only_calls[0]
+        assert args[0] is kv and args[1] is layer.swa_cache_layer.kv_cache
+        assert args[2] is swa_metadata.slot_mapping and args[3] is positions
+        assert args[-1] is False  # kv_mxfp8
+    else:
+        assert out.dtype == torch.float8_e4m3fn
+        assert not kv_only_calls
+
+
+@pytest.mark.parametrize(
+    ("plain_fp8_kv", "use_pcp", "num_heads", "is_neox_style"),
+    [
+        (False, False, 16, False),
+        (True, True, 16, False),
+        (True, False, 24, False),
+        (True, False, 16, True),
+    ],
+    ids=["fp8_ds_mla", "pcp", "24_heads", "neox"],
+)
+def test_dsv41_fused_q_rope_needs_plain_fp8_gptj(
+    monkeypatch, plain_fp8_kv: bool, use_pcp: bool, num_heads: int, is_neox_style: bool
+) -> None:
+    """The fused Q RoPE needs a per-tensor fp8 cache, no PCP, a head count of
+    gfx950's fp8 kernel and GPT-J RoPE, even with an aiter that has it."""
+    from vllm._aiter_ops import rocm_aiter_ops
+    from vllm.models.deepseek_v41.amd.rocm import _fused_q_rope_min_tokens
+
+    monkeypatch.setattr(rocm_aiter_ops, "sparse_mla_fuses_q_rope", lambda: True)
+    assert _fused_q_rope_min_tokens(True, False, 16, False) is not None
+    min_tokens = _fused_q_rope_min_tokens(
+        plain_fp8_kv, use_pcp, num_heads, is_neox_style
+    )
+    assert min_tokens is None

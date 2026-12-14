@@ -632,6 +632,7 @@ steps:
       - image-build-amd
       source_file_dependencies:
       - vllm/v1/attention/backend.py
+      - vllm/models/deepseek_v4/amd/rocm.py
       - vllm/models/deepseek_v41/amd/rocm.py
       - vllm/models/deepseek_v41/sparse_mla.py
       - vllm/v1/attention/backends/mla/rocm_aiter_mla.py
@@ -666,6 +667,8 @@ steps:
       - pytest -v -s tests/kernels/attention/test_rocm_aiter_mla_op_registration.py
       - pytest -v -s tests/kernels/attention/test_rocm_triton_attn_dsv4.py::test_dsv41_adaptive_mla_swa_metadata_graph_replay
       - pytest -v -s tests/kernels/attention/test_rocm_triton_attn_dsv4.py::test_plain_fp8_fused_q_rope_matches_separate_q_pass
+      - pytest -v -s tests/kernels/attention/test_rocm_triton_attn_dsv4.py::test_dsv41_fused_q_rope_dispatch
+      - pytest -v -s tests/kernels/attention/test_rocm_triton_attn_dsv4.py::test_dsv41_fused_q_rope_needs_plain_fp8_gptj
       - pytest -v -s tests/kernels/attention/test_dcp_indexer_rocm.py
       - pytest -v -s tests/kernels/attention/test_kimi_mxfp4_indexer.py
       - pytest -v -s tests/kernels/attention/test_rocm_aiter_flydsl_sparse_mla.py
