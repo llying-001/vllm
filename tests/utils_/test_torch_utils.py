@@ -357,3 +357,13 @@ def test_set_random_seed_differs_per_data_parallel_index():
     assert draws(42, 1) == draws(42, 1)
     assert len({str(draws(42, i)) for i in range(4)}) == 4
     assert draws(42, 1) != draws(43, 1)
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm only.")
+def test_aux_stream_high_priority(monkeypatch) -> None:
+    """VLLM_AUX_STREAM_HIGH_PRIORITY takes the stream from the high-priority pool."""
+    monkeypatch.setenv("VLLM_AUX_STREAM_HIGH_PRIORITY", "1")
+    monkeypatch.setattr("vllm.utils.torch_utils._aux_stream", None)
+    _, greatest = torch.cuda.Stream.priority_range()
+    stream = aux_stream()
+    assert stream is not None and stream.priority == greatest

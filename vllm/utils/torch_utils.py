@@ -943,16 +943,23 @@ _aux_stream: torch.cuda.Stream | None = None
 
 def aux_stream() -> torch.cuda.Stream | None:
     """Ensures aux_stream is initialized only once. On NVIDIA GPUs it is created
-    with `new_unpooled_stream()`, outside torch's stream pool; on other platforms
-    it behaves the same as `torch.Stream`."""
+    with `new_unpooled_stream()`, outside torch's stream pool; on ROCm with
+    `VLLM_AUX_STREAM_HIGH_PRIORITY` it comes from torch's high-priority pool;
+    otherwise it behaves the same as `torch.Stream`."""
     global _aux_stream
 
     from vllm.platforms import current_platform
 
     if _aux_stream is None and current_platform.is_cuda_alike():
-        _aux_stream = (
-            new_unpooled_stream() if current_platform.is_cuda() else torch.cuda.Stream()
-        )
+        if current_platform.is_cuda():
+            _aux_stream = new_unpooled_stream()
+        elif envs.VLLM_AUX_STREAM_HIGH_PRIORITY:
+            # Lower numbers are higher priorities; priority_range() is
+            # (least, greatest).
+            _, greatest = torch.cuda.Stream.priority_range()
+            _aux_stream = torch.cuda.Stream(priority=greatest)
+        else:
+            _aux_stream = torch.cuda.Stream()
 
     return _aux_stream
 
