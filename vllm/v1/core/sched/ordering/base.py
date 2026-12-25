@@ -38,6 +38,13 @@ class Ordering:
     """Whether every running prefill chunk takes the token budget before any
     waiting request. Otherwise `chunk_goes_first` decides between the next
     chunk and the next waiting request. Running decodes go before both."""
+    connector_lookahead: int = 0
+    """With a KV connector: on steps that can admit a prefill, before
+    `refresh_queues`, the scheduler asks the connector for the hits of up to
+    this many waiting requests, earliest arrival first, whose hit
+    `prefill_estimator` still awaits (`awaits_lookup`), and records the hits
+    the connector already knows (`KVConnectorBase_V1.
+    lookahead_num_new_matched_tokens`)."""
 
     def __init__(self, context: OrderingContext) -> None:
         self.context = context
