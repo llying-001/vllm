@@ -358,6 +358,7 @@ def test_dummy_sampler_run_profiles_verify_logits(
     logits_rows = []
     sampled = []
     runner = GPUModelRunner.__new__(GPUModelRunner)
+    runner.vllm_config = SimpleNamespace(speculative_config=None)
     runner.max_num_tokens = max_num_tokens
     runner.max_num_reqs = max_num_reqs
     runner.decode_query_len = decode_query_len

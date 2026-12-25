@@ -602,9 +602,8 @@ class UMBPStoreConnectorScheduler:
         counted = self._count_external_hit(pending.context, hits)
         return 0 if counted is None else counted[0]
 
-    @staticmethod
     def _lookup_matches(
-        context: _LookupContext, request: Request, num_computed_tokens: int
+        self, context: _LookupContext, request: Request, num_computed_tokens: int
     ) -> bool:
         return (
             context.request is request

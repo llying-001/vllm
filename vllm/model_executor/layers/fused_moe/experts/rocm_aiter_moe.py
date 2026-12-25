@@ -208,7 +208,9 @@ def mxfp4_dispatch_token_window(
 
 
 def use_mxfp4_dispatch(
-    num_dispatched_tokens: int, hidden_size: int, token_window: tuple[int, int]
+    num_dispatched_tokens: int,
+    hidden_size: int,
+    token_window: tuple[int, int] = _MXFP4_W4A4_DISPATCH_TOKENS,
 ) -> bool:
     """Whether a naive DP dispatch of `num_dispatched_tokens` rows (summed over
     the ranks, so every rank decides the same) should quantize to MXFP4 before
